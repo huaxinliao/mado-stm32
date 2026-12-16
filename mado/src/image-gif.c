@@ -1,0 +1,687 @@
+/*
+ * Twin - A Tiny Window System
+ * Copyright (c) 2024 National Cheng Kung University, Taiwan
+ * All rights reserved.
+ *
+ * This file integrates the GIF decoder originally developed by Marcel Rodrigues
+ * as part of the gifdec project. You can find the original gifdec project at:
+ * https://github.com/lecram/gifdec
+ */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ff.h"
+#include "twin.h"
+#include "twin_private.h"
+
+typedef struct {
+    int size;
+    uint8_t colors[0x100 * 3];
+} gif_palette_t;
+
+typedef struct {
+    uint16_t delay;
+    uint8_t tindex;
+    uint8_t disposal;
+    int input;
+    int transparency;
+} gif_gce_t;
+
+typedef struct _twin_gif {
+    FIL fd;
+    FSIZE_t anim_start;
+    twin_coord_t width, height;
+    twin_coord_t depth;
+    twin_count_t loop_count;
+    gif_gce_t gce;
+    gif_palette_t *palette;
+    gif_palette_t lct, gct;
+    uint16_t fx, fy, fw, fh;
+    uint8_t bgindex;
+    uint8_t *canvas, *frame;
+} twin_gif_t;
+
+#define MIN(A, B) ((A) < (B) ? (A) : (B))
+#define MAX(A, B) ((A) > (B) ? (A) : (B))
+
+typedef struct {
+    uint16_t length;
+    uint16_t prefix;
+    uint8_t suffix;
+} entry_t;
+
+typedef struct {
+    int bulk;
+    int n_entries;
+    entry_t *entries;
+} table_t;
+
+static uint16_t read_num(FIL *fd)
+{
+    uint8_t bytes[2];
+    UINT br;
+
+    f_read(fd, bytes, 2, &br);
+    return bytes[0] + (((uint16_t) bytes[1]) << 8);
+}
+
+static twin_gif_t *gif_open(const char *fname)
+{
+    FRESULT res;
+    uint8_t sigver[3];
+    UINT br;
+    uint16_t width, height, depth;
+    uint8_t fdsz, bgidx, aspect;
+    int i;
+    uint8_t *bgcolor;
+    int gct_sz;
+    twin_gif_t *gif;
+
+    /* Create twin_gif_t Structure. */
+    gif = calloc(1, sizeof(*gif));
+    if (!gif)
+        return NULL;
+    res = f_open(&(gif->fd), fname, FA_READ);
+    if (res != FR_OK) {
+        free(gif);
+        return NULL;
+    }
+    /* Header */
+    f_read(&(gif->fd), sigver, 3, &br);
+    if (memcmp(sigver, "GIF", 3) != 0) {
+        log_error("Invalid signature");
+        goto fail;
+    }
+    /* Version */
+    f_read(&(gif->fd), sigver, 3, &br);
+    if (memcmp(sigver, "89a", 3) != 0) {
+        log_error("Invalid version");
+        goto fail;
+    }
+    /* Width x Height */
+    width = read_num(&(gif->fd));
+    height = read_num(&(gif->fd));
+    /* FDSZ */
+    f_read(&(gif->fd), &fdsz, 1, &br);
+    /* Presence of GCT */
+    if (!(fdsz & 0x80)) {
+        log_error("No global color table");
+        goto fail;
+    }
+    /* Color Space's Depth */
+    depth = ((fdsz >> 4) & 7) + 1;
+    /* Ignore Sort Flag. */
+    /* GCT Size */
+    gct_sz = 1 << ((fdsz & 0x07) + 1);
+    /* Background Color Index */
+    f_read(&(gif->fd), &bgidx, 1, &br);
+    /* Aspect Ratio */
+    f_read(&(gif->fd), &aspect, 1, &br);
+    gif->width = width;
+    gif->height = height;
+    gif->depth = depth;
+    /* Read GCT */
+    gif->gct.size = gct_sz;
+    f_read(&(gif->fd), gif->gct.colors, 3 * gif->gct.size, &br);
+    gif->palette = &gif->gct;
+    gif->bgindex = bgidx;
+    gif->frame = calloc(4, (size_t)width * height);
+    if (!gif->frame) {
+        goto fail;
+    }
+    gif->canvas = &gif->frame[width * height];
+    if (gif->bgindex)
+        memset(gif->frame, gif->bgindex, gif->width * gif->height);
+    bgcolor = &gif->palette->colors[gif->bgindex * 3];
+    if (bgcolor[0] || bgcolor[1] || bgcolor[2])
+        for (i = 0; i < gif->width * gif->height; i++)
+            memcpy(&gif->canvas[i * 3], bgcolor, 3);
+    gif->anim_start = f_tell(&(gif->fd));
+    goto ok;
+fail:
+    f_close(&(gif->fd));
+    free(gif->frame);
+    free(gif);
+    return NULL;
+ok:
+    return gif;
+}
+
+static void discard_sub_blocks(twin_gif_t *gif)
+{
+    uint8_t size;
+    UINT br;
+
+    while (f_read(&(gif->fd), &size, 1, &br) == FR_OK && br > 0 && size > 0) {
+        f_lseek(&(gif->fd), f_tell(&(gif->fd)) + size);
+    }
+}
+
+static table_t *table_new(int key_size)
+{
+    int init_bulk = MAX(1 << (key_size + 1), 0x100);
+    table_t *table = malloc(sizeof(*table) + sizeof(entry_t) * init_bulk);
+    if (table) {
+        table->bulk = init_bulk;
+        table->n_entries = (1 << key_size) + 2;
+        table->entries = (entry_t *) &table[1];
+        for (int key = 0; key < (1 << key_size); key++) {
+            /* clang-format off */
+            table->entries[key] = (entry_t) {1, 0xFFF, key};
+            /* clang-format on */
+        }
+    }
+    return table;
+}
+
+/* Add table entry. Return value:
+ *  0 on success
+ *  +1 if key size must be incremented after this addition
+ *  -1 if could not realloc table
+ */
+static int entry_add(table_t **table_p,
+                     uint16_t length,
+                     uint16_t prefix,
+                     uint8_t suffix)
+{
+    table_t *table = *table_p;
+    if (table->n_entries == table->bulk) {
+        table->bulk *= 2;
+        table = realloc(table, sizeof(*table) + sizeof(entry_t) * table->bulk);
+        if (!table)
+            return -1;
+        table->entries = (entry_t *) &table[1];
+        *table_p = table;
+    }
+    /* clang-format off */
+    table->entries[table->n_entries] = (entry_t) {length, prefix, suffix};
+    /* clang-format on */
+    table->n_entries++;
+    if ((table->n_entries & (table->n_entries - 1)) == 0)
+        return 1;
+    return 0;
+}
+
+static uint16_t get_key(twin_gif_t *gif,
+                        int key_size,
+                        uint8_t *sub_len,
+                        uint8_t *shift,
+                        uint8_t *byte)
+{
+    int bits_read;
+    int rpad;
+    int frag_size;
+    uint16_t key;
+    UINT br;
+
+    key = 0;
+    for (bits_read = 0; bits_read < key_size; bits_read += frag_size) {
+        rpad = (*shift + bits_read) % 8;
+        if (rpad == 0) {
+            /* Update byte. */
+            if (*sub_len == 0) {
+                f_read(&(gif->fd), sub_len, 1, &br); /* Must be nonzero! */
+                if (*sub_len == 0)
+                    return 0x1000;
+            }
+            f_read(&(gif->fd), byte, 1, &br);
+            (*sub_len)--;
+        }
+        frag_size = MIN(key_size - bits_read, 8 - rpad);
+        key |= ((uint16_t) ((*byte) >> rpad)) << bits_read;
+    }
+    /* Clear extra bits to the left. */
+    key &= (1 << key_size) - 1;
+    *shift = (*shift + key_size) % 8;
+    return key;
+}
+
+/* Compute output index of y-th input line, in frame of height h. */
+static int interlaced_line_index(int h, int y)
+{
+    int p; /* number of lines in current pass */
+
+    p = (h - 1) / 8 + 1;
+    if (y < p) /* pass 1 */
+        return y * 8;
+    y -= p;
+    p = (h - 5) / 8 + 1;
+    if (y < p) /* pass 2 */
+        return y * 8 + 4;
+    y -= p;
+    p = (h - 3) / 4 + 1;
+    if (y < p) /* pass 3 */
+        return y * 4 + 2;
+    y -= p;
+    /* pass 4 */
+    return y * 2 + 1;
+}
+
+/* Decompress image pixels.
+ * Return 0 on success or -1 on out-of-memory (w.r.t. LZW code table_t).
+ */
+static int read_image_data(twin_gif_t *gif, int interlace)
+{
+    uint8_t sub_len, shift, byte;
+    int init_key_size, key_size;
+    bool is_table_full = false;
+    int frm_off, frm_size, str_len = 0, i, p, x, y;
+    uint16_t key, clear, stop;
+    int ret;
+    table_t *table;
+    entry_t entry = {0};
+    FSIZE_t start, end;
+    UINT br;
+
+    f_read(&(gif->fd), &byte, 1, &br);
+    key_size = (int) byte;
+    if (key_size < 2 || key_size > 8)
+        return -1;
+    start = f_tell(&(gif->fd));
+    discard_sub_blocks(gif);
+    end = f_tell(&(gif->fd));
+    f_lseek(&(gif->fd), start);
+    clear = 1 << key_size;
+    stop = clear + 1;
+    table = table_new(key_size);
+    key_size++;
+    init_key_size = key_size;
+    sub_len = shift = 0;
+    key = get_key(gif, key_size, &sub_len, &shift, &byte); /* clear code */
+    frm_off = 0;
+    ret = 0;
+    frm_size = gif->fw * gif->fh;
+    while (frm_off < frm_size) {
+        if (key == clear) {
+            key_size = init_key_size;
+            table->n_entries = (1 << (key_size - 1)) + 2;
+            is_table_full = false;
+        } else if (!is_table_full) {
+            ret = entry_add(&table, str_len + 1, key, entry.suffix);
+            if (ret == -1) {
+                free(table);
+                return -1;
+            }
+            if (table->n_entries == 0x1000) {
+                ret = 0;
+                is_table_full = true;
+            }
+        }
+        key = get_key(gif, key_size, &sub_len, &shift, &byte);
+        if (key == clear)
+            continue;
+        if (key == stop || key == 0x1000)
+            break;
+        if (key >= table->n_entries)
+            break;
+        if (ret == 1)
+            key_size++;
+        entry = table->entries[key];
+        str_len = entry.length;
+        for (i = 0; i < str_len; i++) {
+            p = frm_off + entry.length - 1;
+            x = p % gif->fw;
+            y = p / gif->fw;
+            if (interlace)
+                y = interlaced_line_index((int) gif->fh, y);
+            gif->frame[(gif->fy + y) * gif->width + gif->fx + x] = entry.suffix;
+            if (entry.prefix == 0xFFF || entry.prefix >= table->n_entries)
+                break;
+            else
+                entry = table->entries[entry.prefix];
+        }
+        frm_off += str_len;
+        if (key < table->n_entries - 1 && !is_table_full)
+            table->entries[table->n_entries - 1].suffix = entry.suffix;
+    }
+    free(table);
+    if (key == stop)
+        f_read(&(gif->fd), &sub_len, 1, &br); /* Must be zero! */
+    f_lseek(&(gif->fd), end);
+    return 0;
+}
+
+/* Read image.
+ * Return 0 on success or -1 on out-of-memory (w.r.t. LZW code table_t).
+ */
+static int read_image(twin_gif_t *gif)
+{
+    uint8_t fisrz;
+    int interlace;
+    UINT br;
+
+    /* Image Descriptor. */
+    gif->fx = read_num(&(gif->fd));
+    gif->fy = read_num(&(gif->fd));
+
+    if (gif->fx >= gif->width || gif->fy >= gif->height)
+        return -1;
+
+    gif->fw = read_num(&(gif->fd));
+    gif->fh = read_num(&(gif->fd));
+
+    gif->fw = MIN(gif->fw, gif->width - gif->fx);
+    gif->fh = MIN(gif->fh, gif->height - gif->fy);
+
+    f_read(&(gif->fd), &fisrz, 1, &br);
+    interlace = fisrz & 0x40;
+    /* Ignore Sort Flag. */
+    /* Local Color table_t? */
+    if (fisrz & 0x80) {
+        /* Read LCT */
+        gif->lct.size = 1 << ((fisrz & 0x07) + 1);
+        f_read(&(gif->fd), gif->lct.colors, 3 * gif->lct.size, &br);
+        gif->palette = &gif->lct;
+    } else
+        gif->palette = &gif->gct;
+    /* Image Data. */
+    return read_image_data(gif, interlace);
+}
+
+static void render_frame_rect(twin_gif_t *gif, uint8_t *buffer)
+{
+    int i, j, k;
+    uint8_t index, *color;
+    i = gif->fy * gif->width + gif->fx;
+    for (j = 0; j < gif->fh; j++) {
+        for (k = 0; k < gif->fw; k++) {
+            index = gif->frame[(gif->fy + j) * gif->width + gif->fx + k];
+            color = &gif->palette->colors[index * 3];
+            if (!gif->gce.transparency || index != gif->gce.tindex)
+                memcpy(&buffer[(i + k) * 3], color, 3);
+        }
+        i += gif->width;
+    }
+}
+
+static void dispose(twin_gif_t *gif)
+{
+    int i, j, k;
+    uint8_t *bgcolor;
+    switch (gif->gce.disposal) {
+    case 2: /* Restore to background color. */
+        bgcolor = &gif->palette->colors[gif->bgindex * 3];
+        i = gif->fy * gif->width + gif->fx;
+        for (j = 0; j < gif->fh; j++) {
+            for (k = 0; k < gif->fw; k++)
+                memcpy(&gif->canvas[(i + k) * 3], bgcolor, 3);
+            i += gif->width;
+        }
+        break;
+    case 3: /* Restore to previous, i.e., don't update canvas.*/
+        break;
+    default:
+        /* Add frame non-transparent pixels to canvas. */
+        render_frame_rect(gif, gif->canvas);
+    }
+}
+
+static void read_plain_text_ext(twin_gif_t *gif)
+{
+    /* Discard plain text metadata. */
+    f_lseek(&(gif->fd), f_tell(&(gif->fd)) + 13);
+    /* Discard plain text sub-blocks. */
+    discard_sub_blocks(gif);
+}
+
+static void read_graphic_control_ext(twin_gif_t *gif)
+{
+    uint8_t rdit;
+    UINT br;
+
+    /* Discard block size (always 0x04). */
+    f_lseek(&(gif->fd), f_tell(&(gif->fd)) + 1);
+    f_read(&(gif->fd), &rdit, 1, &br);
+    gif->gce.disposal = (rdit >> 2) & 3;
+    gif->gce.input = rdit & 2;
+    gif->gce.transparency = rdit & 1;
+    gif->gce.delay = read_num(&(gif->fd));
+    f_read(&(gif->fd), &gif->gce.tindex, 1, &br);
+    /* Skip block terminator. */
+    f_lseek(&(gif->fd), f_tell(&(gif->fd)) + 1);
+}
+
+static void read_comment_ext(twin_gif_t *gif)
+{
+    /* Discard comment sub-blocks. */
+    discard_sub_blocks(gif);
+}
+
+static void read_application_ext(twin_gif_t *gif)
+{
+    char app_id[8];
+    char app_auth_code[3];
+    UINT br;
+
+    /* Discard block size (always 0x0B). */
+    f_lseek(&(gif->fd), f_tell(&(gif->fd)) + 1);
+    /* Application Identifier. */
+    f_read(&(gif->fd), app_id, 8, &br);
+    /* Application Authentication Code. */
+    f_read(&(gif->fd), app_auth_code, 3, &br);
+    if (!strncmp(app_id, "NETSCAPE", sizeof(app_id))) {
+        /* Discard block size (0x03) and constant byte (0x01). */
+        f_lseek(&(gif->fd), f_tell(&(gif->fd)) + 2);
+        gif->loop_count = read_num(&(gif->fd));
+        /* Skip block terminator. */
+        f_lseek(&(gif->fd), f_tell(&(gif->fd)) + 1);
+    } else {
+        discard_sub_blocks(gif);
+    }
+}
+
+static void read_ext(twin_gif_t *gif)
+{
+    uint8_t label;
+    UINT br;
+
+    if (f_read(&(gif->fd), &label, 1, &br) != FR_OK || br < 1)
+        return;
+    switch (label) {
+    case 0x01:
+        read_plain_text_ext(gif);
+        break;
+    case 0xF9:
+        read_graphic_control_ext(gif);
+        break;
+    case 0xFE:
+        read_comment_ext(gif);
+        break;
+    case 0xFF:
+        read_application_ext(gif);
+        break;
+    default:
+        log_error("Unknown extension: %02X", label);
+    }
+}
+
+/* Return 1 if got a frame; 0 if got GIF trailer; -1 if error. */
+static int gif_get_frame(twin_gif_t *gif)
+{
+    char sep;
+    UINT br;
+
+    dispose(gif);
+    if (f_read(&(gif->fd), &sep, 1, &br) != FR_OK || br < 1)
+        return -1;
+
+    while (sep != ',') {
+        if (sep == ';')
+            return 0;
+        if (sep != '!')
+            return -1;
+        read_ext(gif);
+        if (f_read(&(gif->fd), &sep, 1, &br) != FR_OK || br < 1)
+            return -1;
+    }
+    if (read_image(gif) == -1)
+        return -1;
+    return 1;
+}
+
+static void gif_render_frame(twin_gif_t *gif, uint8_t *buffer)
+{
+    memcpy(buffer, gif->canvas, gif->width * gif->height * 3);
+    render_frame_rect(gif, buffer);
+}
+
+static int gif_is_bgcolor(const twin_gif_t *gif, const uint8_t *color)
+{
+    return !memcmp(&gif->palette->colors[gif->bgindex * 3], color, 3);
+}
+
+static void gif_rewind(twin_gif_t *gif)
+{
+    f_lseek(&(gif->fd), gif->anim_start);
+}
+
+static void gif_close(twin_gif_t *gif)
+{
+    f_close(&(gif->fd));
+    free(gif->frame);
+    free(gif);
+}
+
+static void _twin_animation_destroy(twin_animation_t *anim)
+{
+    if (!anim)
+        return;
+
+    if (anim->iter)
+        free(anim->iter);
+    if (anim->frames) {
+        for (twin_count_t i = 0; i < anim->n_frames; i++) {
+            if (anim->frames[i])
+                twin_pixmap_destroy(anim->frames[i]);
+        }
+        free(anim->frames);
+    }
+    free(anim->frame_delays);
+    free(anim);
+}
+
+static twin_animation_t *_twin_animation_from_gif_file(const char *path)
+{
+    twin_animation_t *anim = malloc(sizeof(twin_animation_t));
+    if (!anim)
+        return NULL;
+
+    twin_gif_t *gif = gif_open(path);
+    if (!gif) {
+        free(anim);
+        return NULL;
+    }
+
+    anim->n_frames = 0;
+    anim->frames = NULL;
+    anim->frame_delays = NULL;
+    anim->loop = gif->loop_count == 0;
+    anim->width = gif->width;
+    anim->height = gif->height;
+    anim->iter = NULL;
+
+    int frame_count = 0;
+    while (gif_get_frame(gif))
+        frame_count++;
+
+    anim->n_frames = frame_count;
+    anim->frames = malloc(sizeof(twin_pixmap_t *) * frame_count);
+    if (!anim->frames) {
+        free(anim);
+        gif_close(gif);
+        return NULL;
+    }
+    anim->frame_delays = malloc(sizeof(twin_time_t) * frame_count);
+    if (!anim->frame_delays) {
+        free(anim->frames);
+        free(anim);
+        gif_close(gif);
+        return NULL;
+    }
+
+    gif_rewind(gif);
+    uint8_t *color, *frame;
+    frame = malloc(gif->width * gif->height * 3);
+    if (!frame) {
+        free(anim->frame_delays);
+        free(anim->frames);
+        free(anim);
+        gif_close(gif);
+        return NULL;
+    }
+    for (twin_count_t i = 0; i < frame_count; i++) {
+        anim->frames[i] =
+            twin_pixmap_create(TWIN_ARGB32, gif->width, gif->height);
+        if (!anim->frames[i]) {
+            /* Free previously allocated pixmaps */
+            for (twin_count_t j = 0; j < i; j++)
+                twin_pixmap_destroy(anim->frames[j]);
+            free(frame);
+            free(anim->frame_delays);
+            free(anim->frames);
+            free(anim);
+            gif_close(gif);
+            return NULL;
+        }
+        anim->frames[i]->format = TWIN_ARGB32;
+
+        gif_render_frame(gif, frame);
+        color = frame;
+        twin_pointer_t p = twin_pixmap_pointer(anim->frames[i], 0, 0);
+        twin_coord_t row = 0, col = 0;
+        for (int j = 0; j < gif->width * gif->height; j++) {
+            uint8_t r = color[0], g = color[1], b = color[2];
+            if (!gif_is_bgcolor(gif, color))
+                *(p.argb32++) = 0xFF000000U | (r << 16) | (g << 8) | b;
+            /* Construct background */
+            else if (((row >> 3) + (col >> 3)) & 1)
+                *(p.argb32++) = 0xFFAFAFAFU;
+            else
+                *(p.argb32++) = 0xFF7F7F7FU;
+            col++;
+            if (col == gif->width) {
+                row++;
+                col = 0;
+            }
+            /* next palette */
+            color += 3;
+        }
+        /* GIF delay in units of 1/100 second */
+        anim->frame_delays[i] = gif->gce.delay * 10;
+        gif_get_frame(gif);
+    }
+    anim->iter = twin_animation_iter_init(anim);
+    if (!anim->iter) {
+        _twin_animation_destroy(anim);
+        free(frame);
+        gif_close(gif);
+        return NULL;
+    }
+    free(frame);
+    gif_close(gif);
+    return anim;
+}
+
+twin_pixmap_t *_twin_gif_to_pixmap(const char *filepath, twin_format_t fmt)
+{
+    twin_pixmap_t *pix = NULL;
+    /* Current implementation only produces TWIN_ARGB32 */
+    if (fmt != TWIN_ARGB32)
+        return NULL;
+
+    twin_animation_t *gif = _twin_animation_from_gif_file(filepath);
+    if (gif) {
+        /* Allocate pixmap */
+        pix = twin_pixmap_create(fmt, gif->width, gif->height);
+        if (pix) {
+            pix->animation = gif;
+        } else {
+            /* If pixmap creation fails, we must clean up the animation data */
+            _twin_animation_destroy(gif);
+        }
+    }
+
+    return pix;
+}
